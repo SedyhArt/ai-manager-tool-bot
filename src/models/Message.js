@@ -9,6 +9,7 @@ const messageSchema = new mongoose.Schema({
   firstName: { type: String, default: '' },
   lastName: { type: String, default: '' },
   text: { type: String, required: true, maxlength: config.message.maxTextLength },
+  replyToMessageId: { type: Number, default: null },
   date: { type: Date, required: true, index: true },
   expireAt: { type: Date, required: true },
 });

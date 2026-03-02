@@ -7,10 +7,16 @@ function formatDate(date) {
 }
 
 function formatMessagesForPrompt(messages) {
-  return messages.map((m) => {
+  const idToIndex = new Map();
+  messages.forEach((m, i) => idToIndex.set(m.messageId, i + 1));
+
+  return messages.map((m, i) => {
     const time = formatTime(m.date);
     const name = m.firstName || m.username || 'Unknown';
-    return `[${time}] ${name}: ${m.text}`;
+    const replyRef = m.replyToMessageId && idToIndex.has(m.replyToMessageId)
+      ? ` (в ответ на #${idToIndex.get(m.replyToMessageId)})`
+      : '';
+    return `#${i + 1} [${time}] ${name}${replyRef}: ${m.text}`;
   }).join('\n');
 }
 
