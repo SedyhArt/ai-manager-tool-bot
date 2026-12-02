@@ -6,15 +6,24 @@ const { isResponsible, isChatMember } = require('../middleware/accessControl');
 const { linkChannel, unlinkChannel, sendParts } = require('../../services/channel');
 const { createSummary } = require('../../services/summary');
 const { formatDate, formatTime, dayBounds } = require('../../utils/formatters');
+const { parseThreadArgs } = require('../../utils/threadArgs');
+const threads = require('../../services/threads');
 const logger = require('../../utils/logger');
 
+// `args` are whitespace-separated words; `rest` is the raw text after the
+// command word, for commands whose arguments may contain spaces.
 function extractCommand(text, botUsername) {
   const mention = `@${botUsername}`;
   if (!text || !text.includes(mention)) return null;
 
   const after = text.split(mention)[1].trim();
   const parts = after.split(/\s+/);
-  return { command: parts[0]?.toLowerCase() || '', args: parts.slice(1) };
+  const word = parts[0] || '';
+  return {
+    command: word.toLowerCase(),
+    args: parts.slice(1),
+    rest: after.slice(word.length).trim(),
+  };
 }
 
 function reply(ctx, text, opts = {}) {
@@ -38,7 +47,7 @@ function setupCommandHandlers(bot) {
     const parsed = extractCommand(ctx.message.text, ctx.botInfo.username);
     if (!parsed) return next();
 
-    const { command, args } = parsed;
+    const { command, args, rest } = parsed;
     const chatId = ctx.message.chat.id;
     const userId = ctx.message.from.id;
 
@@ -58,6 +67,12 @@ function setupCommandHandlers(bot) {
           return await handleRemoveChannel(ctx, chatId, userId);
         case 'setadmin':
           return await handleSetAdmin(ctx, chatId, userId);
+        case 'thread':
+        case 'тред':
+          return await handleThread(ctx, chatId, userId, rest);
+        case 'threads':
+        case 'треды':
+          return await handleThreadList(ctx, chatId);
         default:
           return await reply(ctx, 'Неизвестная команда. Напишите @' + ctx.botInfo.username + ' help');
       }
@@ -81,8 +96,90 @@ async function handleHelp(ctx) {
     `• @${u} interval N — интервал авто-итогов в минутах (30–1440)\n` +
     `• @${u} setchannel ID — привязать канал-архив\n` +
     `• @${u} removechannel — отвязать канал\n` +
-    `• @${u} setadmin — передать роль ответственного (ответ на сообщение)`;
+    `• @${u} setadmin — передать роль ответственного (ответ на сообщение)\n\n` +
+    'Треды (проекты):\n\n' +
+    `• @${u} threads — список тредов\n` +
+    `• @${u} thread Название — создать тред\n` +
+    `• @${u} thread Название — описание — создать тред с описанием\n` +
+    `• @${u} thread rename Старое -> Новое — переименовать\n` +
+    `• @${u} thread archive Название — убрать в архив (только ответственный)\n\n` +
+    'Можно писать и по-русски: тред, треды, переименовать, архив.';
 
+  await reply(ctx, text);
+}
+
+// --- threads ---
+
+const THREAD_ERROR_TEXT = {
+  EMPTY_NAME: 'Название треда не может быть пустым.',
+  NAME_TOO_LONG: `Название треда должно быть не длиннее ${threads.MAX_NAME_LENGTH} символов.`,
+  NOT_FOUND: 'Тред с таким названием не найден. Список тредов: threads',
+  DEFAULT_THREAD: `Тред «${threads.DEFAULT_THREAD_NAME}» системный, его нельзя переименовать или убрать в архив.`,
+  NAME_TAKEN: 'Тред с таким названием уже есть.',
+  NAME_TAKEN_ARCHIVED: 'Тред с таким названием есть в архиве. Создайте его заново командой thread, чтобы восстановить.',
+};
+
+function threadUsage(u) {
+  return (
+    'Как работать с тредами:\n\n' +
+    `• @${u} thread Ремонт — создать тред\n` +
+    `• @${u} thread Ремонт — ремонт квартиры — с описанием\n` +
+    `• @${u} thread rename Ремонт -> Ремонт дачи — переименовать\n` +
+    `• @${u} thread archive Ремонт — убрать в архив\n` +
+    `• @${u} threads — список тредов`
+  );
+}
+
+async function handleThread(ctx, chatId, userId, rest) {
+  const u = ctx.botInfo.username;
+  const parsed = parseThreadArgs(rest);
+
+  if (parsed.action === 'usage' || parsed.error === 'USAGE') {
+    return await reply(ctx, threadUsage(u));
+  }
+
+  if (parsed.action === 'create') {
+    const result = await threads.createThread(chatId, parsed.name, parsed.description, userId);
+    if (result.error) return await reply(ctx, THREAD_ERROR_TEXT[result.error]);
+
+    const { name } = result.thread;
+    if (result.status === 'exists') return await reply(ctx, `Тред «${name}» уже есть.`);
+    if (result.status === 'restored') return await reply(ctx, `Тред «${name}» восстановлен из архива.`);
+    return await reply(ctx, `🧵 Тред «${name}» создан.`);
+  }
+
+  if (parsed.action === 'rename') {
+    const result = await threads.renameThread(chatId, parsed.oldName, parsed.newName, userId);
+    if (result.error) return await reply(ctx, THREAD_ERROR_TEXT[result.error]);
+    return await reply(ctx, `Тред «${result.oldName}» переименован в «${result.thread.name}».`);
+  }
+
+  if (parsed.action === 'archive') {
+    if (!(await isResponsible(ctx.telegram, chatId, userId))) {
+      return await reply(ctx, NOT_RESPONSIBLE_TEXT);
+    }
+    const result = await threads.archiveThread(chatId, parsed.name, userId);
+    if (result.error) return await reply(ctx, THREAD_ERROR_TEXT[result.error]);
+    return await reply(ctx, `Тред «${result.thread.name}» убран в архив.`);
+  }
+
+  return await reply(ctx, threadUsage(u));
+}
+
+async function handleThreadList(ctx, chatId) {
+  const list = await threads.listThreads(chatId);
+
+  const lines = list.map((t) => {
+    let line = `• ${t.name}`;
+    if (t.isDefault) line += ' (по умолчанию)';
+    if (t.description) line += ` — ${t.description}`;
+    return line;
+  });
+
+  let text = `🧵 Треды:\n\n${lines.join('\n')}`;
+  if (list.length === 1) {
+    text += `\n\nСоздайте тред под проект: @${ctx.botInfo.username} thread Название`;
+  }
   await reply(ctx, text);
 }
 
