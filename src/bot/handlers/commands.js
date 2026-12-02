@@ -2,10 +2,10 @@ const Chat = require('../../models/Chat');
 const Message = require('../../models/Message');
 const Summary = require('../../models/Summary');
 const config = require('../../config');
-const { isResponsible } = require('../middleware/accessControl');
-const { linkChannel, unlinkChannel } = require('../../services/channel');
+const { isResponsible, isChatMember } = require('../middleware/accessControl');
+const { linkChannel, unlinkChannel, sendParts } = require('../../services/channel');
 const { createSummary } = require('../../services/summary');
-const { formatDate, formatTime } = require('../../utils/formatters');
+const { formatDate, formatTime, dayBounds } = require('../../utils/formatters');
 const logger = require('../../utils/logger');
 
 function extractCommand(text, botUsername) {
@@ -18,11 +18,18 @@ function extractCommand(text, botUsername) {
 }
 
 function reply(ctx, text, opts = {}) {
-  return ctx.reply(text, {
-    reply_parameters: { message_id: ctx.message.message_id },
-    ...opts,
-  });
+  return sendParts(
+    (part, o) =>
+      ctx.reply(part, {
+        reply_parameters: { message_id: ctx.message.message_id },
+        ...o,
+      }),
+    text,
+    opts,
+  );
 }
+
+const NOT_RESPONSIBLE_TEXT = 'Эта команда доступна только ответственному пользователю.';
 
 function setupCommandHandlers(bot) {
   bot.on('text', async (ctx, next) => {
@@ -50,7 +57,7 @@ function setupCommandHandlers(bot) {
         case 'removechannel':
           return await handleRemoveChannel(ctx, chatId, userId);
         case 'setadmin':
-          return await handleSetAdmin(ctx, chatId, userId, args);
+          return await handleSetAdmin(ctx, chatId, userId);
         default:
           return await reply(ctx, 'Неизвестная команда. Напишите @' + ctx.botInfo.username + ' help');
       }
@@ -110,16 +117,14 @@ async function handleSummaryLatest(ctx, chatId) {
 }
 
 async function handleSummaryByDate(ctx, chatId, dateStr) {
-  const dayStart = new Date(dateStr + 'T00:00:00.000Z');
-  const dayEnd = new Date(dateStr + 'T23:59:59.999Z');
-
-  if (isNaN(dayStart.getTime())) {
+  const bounds = dayBounds(dateStr);
+  if (!bounds) {
     return await reply(ctx, 'Некорректная дата. Формат: YYYY-MM-DD');
   }
 
   const summaries = await Summary.find({
     chatId,
-    createdAt: { $gte: dayStart, $lte: dayEnd },
+    createdAt: { $gte: bounds.start, $lt: bounds.end },
   }).sort({ createdAt: 1 }).lean();
 
   if (summaries.length === 0) {
@@ -157,10 +162,6 @@ async function handleSummaryNow(ctx, bot, chatId) {
   const chat = await Chat.findOne({ chatId });
   if (!chat) {
     return await reply(ctx, 'Чат не зарегистрирован.');
-  }
-
-  if (chat.summaryInProgress) {
-    return await reply(ctx, 'Итоги уже формируются, подождите.');
   }
 
   const locked = await Chat.findOneAndUpdate(
@@ -221,12 +222,12 @@ async function handleStats(ctx, chatId) {
 // --- interval ---
 
 async function handleInterval(ctx, chatId, userId, args) {
-  if (!(await isResponsible(chatId, userId))) {
-    return await reply(ctx, 'Эта команда доступна только ответственному пользователю.');
+  if (!(await isResponsible(ctx.telegram, chatId, userId))) {
+    return await reply(ctx, NOT_RESPONSIBLE_TEXT);
   }
 
-  const value = parseInt(args[0], 10);
-  if (!value || value < config.summary.minIntervalMinutes || value > config.summary.maxIntervalMinutes) {
+  const value = /^\d+$/.test(args[0] || '') ? Number(args[0]) : NaN;
+  if (!Number.isInteger(value) || value < config.summary.minIntervalMinutes || value > config.summary.maxIntervalMinutes) {
     return await reply(
       ctx,
       `Укажите значение от ${config.summary.minIntervalMinutes} до ${config.summary.maxIntervalMinutes} минут.\n` +
@@ -242,8 +243,8 @@ async function handleInterval(ctx, chatId, userId, args) {
 // --- setchannel / removechannel ---
 
 async function handleSetChannel(ctx, bot, chatId, userId, args) {
-  if (!(await isResponsible(chatId, userId))) {
-    return await reply(ctx, 'Эта команда доступна только ответственному пользователю.');
+  if (!(await isResponsible(ctx.telegram, chatId, userId))) {
+    return await reply(ctx, NOT_RESPONSIBLE_TEXT);
   }
 
   const channelIdStr = args[0];
@@ -255,8 +256,8 @@ async function handleSetChannel(ctx, bot, chatId, userId, args) {
     );
   }
 
-  const channelId = Number(channelIdStr);
-  if (!channelId || !Number.isInteger(channelId)) {
+  const channelId = /^-?\d+$/.test(channelIdStr) ? Number(channelIdStr) : NaN;
+  if (!Number.isSafeInteger(channelId) || channelId === 0) {
     return await reply(ctx, 'Некорректный ID канала. ID должен быть числом (например, -1001234567890).');
   }
 
@@ -276,8 +277,8 @@ async function handleSetChannel(ctx, bot, chatId, userId, args) {
 }
 
 async function handleRemoveChannel(ctx, chatId, userId) {
-  if (!(await isResponsible(chatId, userId))) {
-    return await reply(ctx, 'Эта команда доступна только ответственному пользователю.');
+  if (!(await isResponsible(ctx.telegram, chatId, userId))) {
+    return await reply(ctx, NOT_RESPONSIBLE_TEXT);
   }
 
   const chat = await Chat.findOne({ chatId });
@@ -291,32 +292,61 @@ async function handleRemoveChannel(ctx, chatId, userId) {
 
 // --- setadmin ---
 
-async function handleSetAdmin(ctx, chatId, userId, args) {
-  if (!(await isResponsible(chatId, userId))) {
-    return await reply(ctx, 'Эта команда доступна только текущему ответственному.');
+async function handleSetAdmin(ctx, chatId, userId) {
+  if (!(await isResponsible(ctx.telegram, chatId, userId))) {
+    return await reply(ctx, NOT_RESPONSIBLE_TEXT);
   }
 
-  const replyMsg = ctx.message.reply_to_message;
-  if (replyMsg && replyMsg.from && !replyMsg.from.is_bot) {
-    const newAdminId = replyMsg.from.id;
-    const newAdminName = replyMsg.from.first_name || replyMsg.from.username || newAdminId;
-    await Chat.findOneAndUpdate({ chatId }, { 'settings.responsibleUserId': newAdminId });
-    await reply(ctx, `${newAdminName} назначен ответственным.`);
-    logger.info({ chatId, oldAdmin: userId, newAdmin: newAdminId }, 'Admin changed');
-    return;
+  const target = await resolveNewAdmin(ctx, chatId);
+  if (!target) {
+    return await reply(
+      ctx,
+      'Укажите нового ответственного: ответьте на его сообщение или упомяните его через @username (он должен писать в этом чате).\n' +
+        'Пример: @' + ctx.botInfo.username + ' setadmin @username',
+    );
   }
 
-  const mentionEntity = ctx.message.entities?.find((e) => e.type === 'text_mention');
-  if (mentionEntity) {
-    const newAdminId = mentionEntity.user.id;
-    const newAdminName = mentionEntity.user.first_name || newAdminId;
-    await Chat.findOneAndUpdate({ chatId }, { 'settings.responsibleUserId': newAdminId });
-    await reply(ctx, `${newAdminName} назначен ответственным.`);
-    logger.info({ chatId, oldAdmin: userId, newAdmin: newAdminId }, 'Admin changed');
-    return;
+  if (!(await isChatMember(ctx.telegram, chatId, target.id))) {
+    return await reply(ctx, 'Этого пользователя нет в чате.');
   }
 
-  await reply(ctx, 'Ответьте на сообщение пользователя, которого хотите назначить ответственным.\nПример: ответьте на его сообщение с текстом @' + ctx.botInfo.username + ' setadmin');
+  await Chat.findOneAndUpdate({ chatId }, { 'settings.responsibleUserId': target.id });
+  await reply(ctx, `${target.name} назначен ответственным.`);
+  logger.info({ chatId, oldAdmin: userId, newAdmin: target.id }, 'Admin changed');
+}
+
+async function resolveNewAdmin(ctx, chatId) {
+  const { reply_to_message: replyMsg, entities = [], text } = ctx.message;
+
+  if (replyMsg?.from && !replyMsg.from.is_bot) {
+    const { id, first_name, username } = replyMsg.from;
+    return { id, name: first_name || username || String(id) };
+  }
+
+  const textMention = entities.find((e) => e.type === 'text_mention' && e.user && !e.user.is_bot);
+  if (textMention) {
+    const { id, first_name, username } = textMention.user;
+    return { id, name: first_name || username || String(id) };
+  }
+
+  const botMention = `@${ctx.botInfo.username}`.toLowerCase();
+  const mention = entities.find(
+    (e) => e.type === 'mention' && text.substr(e.offset, e.length).toLowerCase() !== botMention,
+  );
+  if (mention) {
+    const username = text.substr(mention.offset + 1, mention.length - 1);
+    const known = await Message.findOne({
+      chatId,
+      username: new RegExp(`^${username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+    })
+      .sort({ date: -1 })
+      .lean();
+    if (known) {
+      return { id: known.userId, name: known.firstName || known.username };
+    }
+  }
+
+  return null;
 }
 
 module.exports = setupCommandHandlers;

@@ -29,10 +29,10 @@ async function unlinkChannel(chatId) {
   logger.info({ chatId }, 'Channel unlinked');
 }
 
-async function publishToChannel(bot, channelId, text) {
-  const maxLen = 4096;
-  const parts = [];
+const MAX_MESSAGE_LENGTH = 4096;
 
+function splitText(text, maxLen = MAX_MESSAGE_LENGTH) {
+  const parts = [];
   let remaining = text;
   while (remaining.length > 0) {
     if (remaining.length <= maxLen) {
@@ -44,25 +44,56 @@ async function publishToChannel(bot, channelId, text) {
     parts.push(remaining.slice(0, cutAt));
     remaining = remaining.slice(cutAt).trimStart();
   }
+  return parts;
+}
 
-  let firstMessageId = null;
-  for (const part of parts) {
-    const sent = await retry(
-      () => bot.telegram.sendMessage(channelId, part, { parse_mode: 'Markdown' }),
-      { attempts: 3, delayMs: 1000, label: 'publishToChannel' },
-    );
-    if (!firstMessageId) firstMessageId = sent.message_id;
+function isParseError(err) {
+  return err?.response?.error_code === 400 && /can't parse entities/i.test(err.response.description || '');
+}
+
+// Sends text split into Telegram-sized parts. If Telegram rejects the markup
+// (LLM output can contain unbalanced * or _), the part is re-sent as plain text.
+// `send(text, opts)` performs a single send; returns the list of sent messages.
+async function sendParts(send, text, opts = {}, retryOpts = null) {
+  const sendOne = async (part) => {
+    try {
+      return await send(part, opts);
+    } catch (err) {
+      if (opts.parse_mode && isParseError(err)) {
+        logger.warn({ err }, 'Markdown rejected by Telegram, resending as plain text');
+        const { parse_mode, ...plain } = opts;
+        return await send(part, plain);
+      }
+      throw err;
+    }
+  };
+
+  const sent = [];
+  for (const part of splitText(text)) {
+    sent.push(retryOpts ? await retry(() => sendOne(part), retryOpts) : await sendOne(part));
   }
+  return sent;
+}
 
-  return firstMessageId;
+async function publishToChannel(bot, channelId, text) {
+  const sent = await sendParts(
+    (part, opts) => bot.telegram.sendMessage(channelId, part, opts),
+    text,
+    { parse_mode: 'Markdown' },
+    { attempts: 3, delayMs: 1000, label: 'publishToChannel' },
+  );
+  return sent[0]?.message_id ?? null;
 }
 
 async function safeSendMessage(bot, chatId, text, opts = {}) {
   try {
-    return await retry(
-      () => bot.telegram.sendMessage(chatId, text, opts),
+    const sent = await sendParts(
+      (part, o) => bot.telegram.sendMessage(chatId, part, o),
+      text,
+      opts,
       { attempts: 2, delayMs: 1000, label: `sendMessage(${chatId})` },
     );
+    return sent[0] || null;
   } catch (err) {
     const code = err?.response?.error_code;
     if (code === 403) {
@@ -74,4 +105,4 @@ async function safeSendMessage(bot, chatId, text, opts = {}) {
   }
 }
 
-module.exports = { linkChannel, unlinkChannel, publishToChannel, safeSendMessage };
+module.exports = { linkChannel, unlinkChannel, publishToChannel, safeSendMessage, sendParts };

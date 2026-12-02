@@ -1,9 +1,24 @@
+const TIME_ZONE = 'Europe/Moscow';
+
 function formatTime(date) {
-  return date.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Moscow' });
+  return date.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', timeZone: TIME_ZONE });
 }
 
 function formatDate(date) {
-  return date.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'Europe/Moscow' });
+  return date.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: TIME_ZONE });
+}
+
+const MSK_OFFSET_MS = 3 * 60 * 60 * 1000; // Moscow has no DST
+
+// Returns [start, end) of a calendar day (YYYY-MM-DD) in Moscow time, or null if the date is invalid.
+function dayBounds(dateStr) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!m) return null;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const utc = new Date(Date.UTC(y, mo - 1, d));
+  if (utc.getUTCFullYear() !== y || utc.getUTCMonth() !== mo - 1 || utc.getUTCDate() !== d) return null;
+  const start = new Date(utc.getTime() - MSK_OFFSET_MS);
+  return { start, end: new Date(start.getTime() + 24 * 60 * 60 * 1000) };
 }
 
 function formatMessagesForPrompt(messages) {
@@ -46,4 +61,4 @@ function formatCompactSummary(summaryText, periodStart, periodEnd) {
   return result;
 }
 
-module.exports = { formatTime, formatDate, formatMessagesForPrompt, formatShortNotification, formatCompactSummary };
+module.exports = { formatTime, formatDate, dayBounds, formatMessagesForPrompt, formatShortNotification, formatCompactSummary };
