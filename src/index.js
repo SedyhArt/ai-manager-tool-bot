@@ -5,6 +5,8 @@ const createBot = require('./bot');
 const { startScheduler } = require('./services/scheduler');
 const Chat = require('./models/Chat');
 
+const POLLING_ERROR_EXIT_DELAY_MS = 10_000;
+
 async function connectDatabase() {
   logger.info('Connecting to MongoDB...');
   await mongoose.connect(config.mongodbUri);
@@ -55,9 +57,16 @@ async function main() {
     process.once('SIGINT', () => shutdown('SIGINT'));
     process.once('SIGTERM', () => shutdown('SIGTERM'));
 
+    // Once polling fails (e.g. 409 from a second instance with the same token),
+    // Telegraf never resumes it while the process keeps running. Exit instead so
+    // the container restart policy brings the bot back. The delay keeps a
+    // persistent conflict from turning into a tight restart loop.
     bot.launch()
       .then(() => logger.info('Bot polling stopped'))
-      .catch((err) => logger.error({ err }, 'Bot polling error'));
+      .catch((err) => {
+        logger.fatal({ err }, 'Bot polling error, exiting for restart');
+        setTimeout(() => process.exit(1), POLLING_ERROR_EXIT_DELAY_MS);
+      });
 
     logger.info('Bot started (polling mode)');
     startScheduler(bot);
