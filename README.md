@@ -96,29 +96,43 @@ npm run dev
 
 ## Деплой на GCP (Compute Engine)
 
+Текущий прод: проект `project-1e9927c5-e66f-4645-86b` («My First Project»), VM `chat-assistant`, зона `us-central1-a`.
+
+```bash
+export CLOUDSDK_CORE_PROJECT=project-1e9927c5-e66f-4645-86b
+export CLOUDSDK_COMPUTE_ZONE=us-central1-a
+```
+
 ### 1. Создать VM
 
 ```bash
 gcloud compute instances create chat-assistant \
-  --zone=europe-west1-b \
   --machine-type=e2-micro \
   --image-family=ubuntu-2404-lts-amd64 \
   --image-project=ubuntu-os-cloud \
-  --boot-disk-size=20GB \
+  --boot-disk-size=30GB \
+  --boot-disk-type=pd-standard \
   --tags=chat-assistant
 ```
 
-`e2-micro` входит в бесплатный tier GCP.
+`e2-micro` и `pd-standard` до 30 ГБ входят в Always Free **только** в регионах
+`us-central1`, `us-west1` и `us-east1`. В европейских регионах VM платная (~$7–8/мес).
+Входящие порты открывать не нужно: бот работает в режиме polling.
 
 ### 2. Подключиться к VM
 
 ```bash
-gcloud compute ssh chat-assistant --zone=europe-west1-b
+gcloud compute ssh chat-assistant
 ```
 
-### 3. Установить Docker
+### 3. Swap и Docker
+
+У `e2-micro` меньше 1 ГБ RAM, поэтому для бота и MongoDB нужен swap:
 
 ```bash
+sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 sudo apt update && sudo apt install -y docker.io docker-compose-v2
 sudo usermod -aG docker $USER
 ```
@@ -127,7 +141,7 @@ sudo usermod -aG docker $USER
 
 ```bash
 exit
-gcloud compute ssh chat-assistant --zone=europe-west1-b
+gcloud compute ssh chat-assistant
 ```
 
 ### 4. Загрузить проект
@@ -139,14 +153,12 @@ git clone <url-репозитория> ~/chat-assistant
 cd ~/chat-assistant
 ```
 
-**Вариант B — через scp:**
+**Вариант B — архивом с локальной машины:**
 
 ```bash
-# С локальной машины:
-gcloud compute scp --recurse \
-  --exclude='node_modules|.env|.git' \
-  ./ chat-assistant:~/chat-assistant \
-  --zone=europe-west1-b
+git archive --format=tar.gz -o /tmp/bot.tgz HEAD
+gcloud compute scp /tmp/bot.tgz chat-assistant:~/bot.tgz
+gcloud compute ssh chat-assistant --command='mkdir -p ~/chat-assistant && tar xzf ~/bot.tgz -C ~/chat-assistant && rm ~/bot.tgz'
 ```
 
 ### 5. Настроить .env на сервере
@@ -154,8 +166,12 @@ gcloud compute scp --recurse \
 ```bash
 cd ~/chat-assistant
 cp .env.example .env
+chmod 600 .env
 nano .env
 ```
+
+`MONGODB_URI` в `.env` ни на что не влияет: `docker-compose.yml` задаёт его сам
+(`mongodb://mongo:27017/chat-assistant`). Данные MongoDB лежат в volume `mongo_data` на диске VM.
 
 ### 6. Запустить
 
@@ -181,7 +197,7 @@ Starting summary scheduler (every 10 minutes)
 
 ```bash
 cd ~/chat-assistant
-git pull                          # или scp заново
+git pull                          # или заново загрузить архив (вариант B)
 docker compose up -d --build      # пересоберёт только изменённые файлы
 ```
 
